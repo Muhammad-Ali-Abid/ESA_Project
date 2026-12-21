@@ -1,0 +1,406 @@
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <ESP_I2S.h>
+
+// ---------- EDIT THESE ----------
+const char* WIFI_SSID  = "-_-";
+const char* WIFI_PASS  = "ma_ni_bataung";
+const char* WIT_TOKEN  = "**************";
+const char* WIT_VOICE  = "Rebecca";
+const char* IGRIS_URL  = "https://igris-api.vercel.app/chat";
+const char* IGRIS_KEY  = "*****************";   
+const char* SESSION_ID = "esp32";                
+// --------------------------------
+
+
+
+
+
+// STM32 link
+#define STM_RX_PIN 16
+#define STM_TX_PIN 17
+#define STM_BAUD   115200
+
+// Microphone (I2S in)
+#define MIC_BCLK   26
+#define MIC_WS     25
+#define MIC_DIN    33
+#define MIC_SLOT   I2S_STD_SLOT_LEFT
+#define GAIN_SHIFT 14   // lower = louder (peak 32768 means clipping: raise this number)
+
+// Speaker amplifier (I2S out)
+#define SPK_BCLK   27
+#define SPK_WS     14
+#define SPK_DOUT   32
+#define SPK_VOLUME 2.0f   // 1.0 = unchanged, 2.0 = double. Too high causes distortion
+
+#define SAMPLE_RATE  16000   // speaker playback rate (Wit.ai TTS output is 16 kHz)
+#define MIC_RATE     8000    // microphone rate: 8 kHz halves the audio buffer (48 KB) so the
+                             // secure connection to Wit.ai has enough free memory
+#define RECORD_SEC   3
+#define NUM_SAMPLES  (MIC_RATE * RECORD_SEC)
+
+I2SClass i2sIn;
+I2SClass i2sOut;
+int16_t* audioBuf = nullptr;
+String stmLine;
+
+// ---------------- UART to STM32 ----------------
+void sendMsg(const char* msg) {
+  Serial2.print(msg);
+  Serial2.print('\n');
+  Serial.printf("-> STM32: %s\n", msg);
+}
+
+void sendError(const char* reason) {
+  String m = String("ERROR:") + reason;
+  sendMsg(m.c_str());
+}
+
+// ---------------- Recording ----------------
+void recordAudio() {
+  size_t n = 0;
+  static int32_t chunk[256];
+  i2sIn.readBytes((char*)chunk, sizeof(chunk));   // flush old DMA data
+
+  while (n < NUM_SAMPLES) {
+    size_t want = min((size_t)256, (size_t)(NUM_SAMPLES - n));
+    size_t got = i2sIn.readBytes((char*)chunk, want * sizeof(int32_t)) / sizeof(int32_t);
+    for (size_t i = 0; i < got; i++) {
+      int32_t s = chunk[i] >> GAIN_SHIFT;
+      if (s > 32767) s = 32767;
+      if (s < -32768) s = -32768;
+      audioBuf[n++] = (int16_t)s;
+    }
+  }
+  int peak = 0;
+  for (int i = 0; i < NUM_SAMPLES; i++) peak = max(peak, abs((int)audioBuf[i]));
+  Serial.printf("Peak level: %d\n", peak);
+}
+
+// ---------------- JSON helpers ----------------
+String jsonEscape(const String& s) {
+  String out;
+  out.reserve(s.length() + 8);
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += c; }
+    else if (c == '\n' || c == '\r' || c == '\t') out += ' ';
+    else out += c;
+  }
+  return out;
+}
+
+// Reads the string value of "key" from a JSON body, decoding \" \\ \n and \uXXXX.
+String extractJsonString(const String& body, const char* key, bool last = false) {
+  String pat = String("\"") + key + "\"";
+  int i = last ? body.lastIndexOf(pat) : body.indexOf(pat);
+  if (i < 0) return "";
+  i = body.indexOf(':', i);
+  if (i < 0) return "";
+  i = body.indexOf('"', i + 1);
+  if (i < 0) return "";
+  String out;
+  int len = body.length();
+  for (i++; i < len; i++) {
+    char c = body[i];
+    if (c == '"') return out;
+    if (c == '\\' && i + 1 < len) {
+      char n = body[++i];
+      if (n == 'n' || n == 'r' || n == 't') out += ' ';
+      else if (n == 'u' && i + 4 < len) {
+        long cp = strtol(body.substring(i + 1, i + 5).c_str(), NULL, 16);
+        i += 4;
+        if (cp == 0x2018 || cp == 0x2019) out += '\'';
+        else if (cp > 31 && cp < 128) out += (char)cp;
+        else out += ' ';
+      } else out += n;
+    } else out += c;
+  }
+  return out;
+}
+
+// ---------------- Diagnostics ----------------
+void printNetInfo(const char* where, int code) {
+  Serial.printf("[%s] HTTP code %d (%s)\n", where, code, HTTPClient::errorToString(code).c_str());
+  Serial.printf("  WiFi: %s, RSSI %d dBm, IP %s\n",
+                WiFi.status() == WL_CONNECTED ? "connected" : "NOT connected",
+                WiFi.RSSI(), WiFi.localIP().toString().c_str());
+  Serial.printf("  Heap: free %u, largest block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+}
+
+// ---------------- Speech -> Text (Wit.ai) ----------------
+String speechToText() {
+  String text = "";
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    client.setTimeout(20);
+    HTTPClient http;
+    http.begin(client, "https://api.wit.ai/speech?v=20240304");
+    http.addHeader("Authorization", String("Bearer ") + WIT_TOKEN);
+    http.addHeader("Content-Type",
+                   "audio/raw;encoding=signed-integer;bits=16;rate=8000;endian=little");
+    http.setTimeout(20000);
+
+    int code = http.POST((uint8_t*)audioBuf, NUM_SAMPLES * sizeof(int16_t));
+    if (code == 200) {
+      String body = http.getString();
+      http.end();
+      Serial.println("Wit reply: " + body);
+      text = extractJsonString(body, "text", true);
+      Serial.println("Heard: " + (text.length() ? text : String("(nothing)")));
+      return text;
+    }
+    printNetInfo("STT", code);
+    if (code > 0) Serial.println(http.getString());   // e.g. 400/401 shows Wit's message
+    http.end();
+    delay(500);
+  }
+  return "\x01";                       // marker meaning "request failed"
+}
+
+// ---------------- AI (IGRIS API on Vercel) ----------------
+String askIgris(const String& question) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.begin(client, IGRIS_URL);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("X-API-Key", IGRIS_KEY);
+  http.addHeader("X-Session-Id", SESSION_ID);
+  http.setTimeout(25000);
+
+  String payload = "{\"q\":\"" + jsonEscape(question) + "\"}";
+  int code = http.POST(payload);
+  String reply = "";
+  if (code == 200) {
+    reply = extractJsonString(http.getString(), "response");
+    Serial.println("IGRIS: " + reply);
+  } else {
+    printNetInfo("AI", code);
+    Serial.println(http.getString());
+  }
+  http.end();
+  return reply;
+}
+
+// ---------------- Text -> Speech (Wit.ai) + playback ----------------
+uint32_t spkRate = 0;   // sample rate the speaker I2S is currently set to
+
+// (Re)starts the speaker I2S at the given rate. Always stereo, so both channels carry the
+// audio: the MAX98357A then plays at full volume whatever its SD/channel pin does.
+bool setSpeakerRate(uint32_t rate) {
+  if (rate == spkRate) return true;
+  if (spkRate != 0) i2sOut.end();
+  i2sOut.setPins(SPK_BCLK, SPK_WS, SPK_DOUT);
+  if (!i2sOut.begin(I2S_MODE_STD, rate, I2S_DATA_BIT_WIDTH_16BIT,
+                    I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
+    Serial.println("Speaker I2S init failed!");
+    spkRate = 0;
+    return false;
+  }
+  spkRate = rate;
+  return true;
+}
+
+bool readExact(WiFiClient* s, uint8_t* dst, size_t n, uint32_t timeoutMs = 5000) {
+  size_t got = 0;
+  uint32_t t = millis();
+  while (got < n) {
+    int a = s->available();
+    if (a > 0) {
+      got += s->readBytes(dst + got, min((size_t)a, n - got));
+      t = millis();
+    } else {
+      if (millis() - t > timeoutMs || (!s->connected() && !s->available())) return false;
+      delay(2);
+    }
+  }
+  return true;
+}
+
+bool skipBytes(WiFiClient* s, size_t n) {
+  uint8_t tmp[32];
+  while (n > 0) {
+    size_t k = min(n, sizeof(tmp));
+    if (!readExact(s, tmp, k)) return false;
+    n -= k;
+  }
+  return true;
+}
+
+// Reads the WAV header from the stream and returns the audio format. Stops right before the samples.
+bool readWavHeader(WiFiClient* s, uint32_t& rate, uint16_t& channels, uint16_t& bits) {
+  uint8_t h[12];
+  if (!readExact(s, h, 12) || memcmp(h, "RIFF", 4) || memcmp(h + 8, "WAVE", 4)) return false;
+  bool haveFmt = false;
+  for (int i = 0; i < 12; i++) {                       // walk the chunks until "data"
+    uint8_t c[8];
+    if (!readExact(s, c, 8)) return false;
+    uint32_t sz = c[4] | (c[5] << 8) | (c[6] << 16) | ((uint32_t)c[7] << 24);
+    if (!memcmp(c, "data", 4)) return haveFmt;
+    if (sz > 4096) return false;                       // unexpected big chunk
+    if (!memcmp(c, "fmt ", 4) && sz >= 16) {
+      uint8_t f[16];
+      if (!readExact(s, f, 16)) return false;
+      uint16_t format = f[0] | (f[1] << 8);
+      channels = f[2] | (f[3] << 8);
+      rate = f[4] | (f[5] << 8) | (f[6] << 16) | ((uint32_t)f[7] << 24);
+      bits = f[14] | (f[15] << 8);
+      if (format != 1) return false;                   // PCM only
+      haveFmt = true;
+      if (!skipBytes(s, sz - 16 + (sz & 1))) return false;
+    } else {
+      if (!skipBytes(s, sz + (sz & 1))) return false;
+    }
+  }
+  return false;
+}
+
+bool speak(const String& text) {
+  WiFiClientSecure client;
+  client.setInsecure();
+  HTTPClient http;
+  http.begin(client, "https://api.wit.ai/synthesize?v=20240304");
+  http.useHTTP10(true);               // no chunked encoding, so the body can be streamed raw
+  http.addHeader("Authorization", String("Bearer ") + WIT_TOKEN);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Accept", "audio/wav");   // the WAV header tells us the real sample rate
+  http.setTimeout(20000);
+
+  String payload = "{\"q\":\"" + jsonEscape(text) + "\",\"voice\":\"" + WIT_VOICE + "\"}";
+  int code = http.POST(payload);
+  if (code != 200) {
+    printNetInfo("TTS", code);
+    if (code > 0) Serial.println(http.getString());
+    http.end();
+    return false;
+  }
+
+  WiFiClient* stream = http.getStreamPtr();
+  uint32_t rate = 0;
+  uint16_t channels = 1, bits = 16;
+  if (!readWavHeader(stream, rate, channels, bits) || bits != 16 ||
+      rate < 8000 || rate > 48000 || channels < 1 || channels > 2) {
+    Serial.println("TTS: unsupported or unreadable audio format");
+    http.end();
+    return false;
+  }
+  Serial.printf("TTS audio: %u Hz, %u channel(s), %u bit\n", (unsigned)rate, channels, bits);
+  if (!setSpeakerRate(rate)) { http.end(); return false; }
+
+  sendMsg("REPLY_READY");             // speech is ready, playback starts now
+
+  static uint8_t buf[1024];
+  static int16_t out[1024];           // stereo output (2 values per input sample)
+  bool haveOdd = false;
+  uint8_t oddByte = 0;
+  uint32_t lastData = millis();
+
+  while (http.connected() || stream->available()) {
+    int avail = stream->available();
+    if (avail <= 0) {
+      if (millis() - lastData > 3000) break;
+      delay(2);
+      continue;
+    }
+    lastData = millis();
+
+    size_t offset = 0;
+    if (haveOdd) { buf[0] = oddByte; offset = 1; haveOdd = false; }
+    int got = stream->readBytes(buf + offset, min((size_t)avail, sizeof(buf) - offset));
+    size_t total = offset + got;
+    if (total & 1) { oddByte = buf[total - 1]; haveOdd = true; total--; }
+
+    int16_t* in = (int16_t*)buf;
+    size_t count = total / 2;
+    size_t outCount = 0;
+    for (size_t i = 0; i < count; i++) {
+      int32_t v = (int32_t)(in[i] * SPK_VOLUME);
+      if (v > 32767) v = 32767;
+      if (v < -32768) v = -32768;
+      out[outCount++] = (int16_t)v;
+      if (channels == 1) out[outCount++] = (int16_t)v;   // mono: copy to the second channel
+    }
+    i2sOut.write((uint8_t*)out, outCount * sizeof(int16_t));
+  }
+
+  static uint8_t silence[1024] = {0};
+  for (int i = 0; i < 8; i++) i2sOut.write(silence, sizeof(silence));
+  http.end();
+  return true;
+}
+
+// ---------------- One full request ----------------
+bool ensureWiFi() {
+  if (WiFi.status() == WL_CONNECTED) return true;
+  WiFi.reconnect();
+  for (int i = 0; i < 20 && WiFi.status() != WL_CONNECTED; i++) delay(250);
+  return WiFi.status() == WL_CONNECTED;
+}
+
+void runRequest() {
+  Serial.println("=== START received ===");
+  if (!ensureWiFi()) { sendError("WiFi lost"); return; }
+
+  recordAudio();
+  sendMsg("RECORD_DONE");
+
+  String heard = speechToText();
+  if (heard == "\x01") { sendError("Speech API failed"); return; }
+  if (heard.length() == 0) { sendError("No speech heard"); return; }
+
+  sendMsg("THINKING");
+  String reply = askIgris(heard);
+  if (reply.length() == 0) { sendError("AI API failed"); return; }
+
+  if (!speak(reply)) { sendError("Voice API failed"); return; }
+  sendMsg("DONE");
+}
+
+// ---------------- Setup / loop ----------------
+void setup() {
+  Serial.begin(115200);
+  Serial2.begin(STM_BAUD, SERIAL_8N1, STM_RX_PIN, STM_TX_PIN);
+
+  size_t bytes = NUM_SAMPLES * sizeof(int16_t);
+  audioBuf = psramFound() ? (int16_t*)ps_malloc(bytes) : (int16_t*)malloc(bytes);
+  if (!audioBuf) {
+    Serial.println("Not enough memory for audio buffer!");
+    while (true) delay(1000);
+  }
+
+  i2sIn.setPins(MIC_BCLK, MIC_WS, -1, MIC_DIN);
+  if (!i2sIn.begin(I2S_MODE_STD, MIC_RATE, I2S_DATA_BIT_WIDTH_32BIT,
+                   I2S_SLOT_MODE_MONO, MIC_SLOT)) {
+    Serial.println("Mic I2S init failed!");
+    while (true) delay(1000);
+  }
+
+  if (!setSpeakerRate(SAMPLE_RATE)) while (true) delay(1000);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.print("Connecting WiFi");
+  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  Serial.println("\nWiFi connected. Waiting for START from STM32.");
+  Serial.printf("Heap after setup: free %u, largest block %u\n", ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+}
+
+void loop() {
+  while (Serial2.available()) {
+    char c = Serial2.read();
+    if (c == '\n') {
+      stmLine.trim();
+      if (stmLine == "START") runRequest();
+      stmLine = "";
+    } else if (c != '\r') {
+      stmLine += c;
+      if (stmLine.length() > 32) stmLine = "";
+    }
+  }
+
+  if (Serial.available() && Serial.read() == 't') runRequest();   // debug without STM32
+}
